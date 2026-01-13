@@ -1,0 +1,25 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+
+# Qt Creator
+*.user
+*.pro.user
+*.autosave
+
+# CMake generated
+CMakeFiles/
+CMakeCache.txt
+*.cmake
+Makefile
+*.ninja
+.ninja_deps
+.ninja_log
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# SQLite database 
+lights.db
