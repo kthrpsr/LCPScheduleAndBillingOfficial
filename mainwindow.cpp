@@ -21,86 +21,16 @@
 #include <QTime>
 #include <QDate>
 #include <Qt>
-#include <QRegularExpression>   // for email validation
+#include <QRegularExpression>
+#include <QInputDialog>
 
-// Rates
-const double LABOR_ONLY_RATE       = 3.0;
-const double LABOR_MATERIALS_RATE  = 5.0;
-const double FAMILY_DISCOUNT_RATE  = 2.0;
-
-// ---------- helpers ----------
-
-static double computePrice(double feet, const QString &pricingType)
-{
-    if (feet <= 0.0)
-        return 0.0;
-
-    if (pricingType.compare("Labor", Qt::CaseInsensitive) == 0)
-        return feet * LABOR_ONLY_RATE;
-
-    if (pricingType.compare("Family", Qt::CaseInsensitive) == 0)
-        return feet * FAMILY_DISCOUNT_RATE;
-
-    return feet * LABOR_MATERIALS_RATE;
-}
-
-static QComboBox* createPricingCombo(QWidget *parent, const QString &current)
-{
-    QComboBox *combo = new QComboBox(parent);
-    combo->addItem("LBR ($3/ft)");
-    combo->addItem("LBR+MTRLS ($5/ft)");
-    combo->addItem("FAMILY DISCOUNT ($2/ft)");
-
-    // Tooltips explaining pricing types
-    combo->setItemData(0,
-                       "Labor only: $3 per foot. Materials billed separately.",
-                       Qt::ToolTipRole);
-    combo->setItemData(1,
-                       "Labor + materials: $5 per foot. Everything included.",
-                       Qt::ToolTipRole);
-    combo->setItemData(2,
-                       "Family discount: $2 per foot (special rate).",
-                       Qt::ToolTipRole);
-
-    if (current.compare("Labor", Qt::CaseInsensitive) == 0 ||
-        current.startsWith("LBR ($3"))
-        combo->setCurrentIndex(0);
-    else if (current.compare("Family", Qt::CaseInsensitive) == 0 ||
-             current.startsWith("FAMILY DISCOUNT"))
-        combo->setCurrentIndex(2);
-    else
-        combo->setCurrentIndex(1);
-
-    return combo;
-}
-
-static QDateEdit* createDateEdit(QWidget *parent, const QString &dateStr)
-{
-    QDateEdit *edit = new QDateEdit(parent);
-    edit->setCalendarPopup(true);
-    edit->setDisplayFormat("MM/dd/yyyy");
-
-    // Tooltip: how to change month/day/year
-    edit->setToolTip(
-        "Click on month, day, or year to select the part you want,\n"
-        "then use the up/down arrows or mouse wheel to change it.\n"
-        "You can also open the calendar and pick a date.");
-
-    if (!dateStr.isEmpty()) {
-        QDate d = QDate::fromString(dateStr, Qt::ISODate);
-        edit->setDate(d.isValid() ? d : QDate::currentDate());
-    } else {
-        edit->setDate(QDate::currentDate());
-    }
-    return edit;
-}
+// ---------- helpers (general) ----------
 
 static QTimeEdit* createSingleTimeEdit(QWidget *parent, const QString &timeStr)
 {
     QTimeEdit *edit = new QTimeEdit(parent);
     edit->setDisplayFormat("hh:mm AP");      // 12 hour with AM/PM
 
-    // Tooltip: how to change hour/minute and AM/PM
     edit->setToolTip(
         "Click on hour, minute, or AM/PM to select it,\n"
         "then use the up/down arrows or mouse wheel to adjust.\n"
@@ -113,6 +43,26 @@ static QTimeEdit* createSingleTimeEdit(QWidget *parent, const QString &timeStr)
         edit->setTime(t.isValid() ? t : QTime(8, 0));
     } else {
         edit->setTime(QTime(8, 0));
+    }
+    return edit;
+}
+
+static QDateEdit* createDateEdit(QWidget *parent, const QString &dateStr)
+{
+    QDateEdit *edit = new QDateEdit(parent);
+    edit->setCalendarPopup(true);
+    edit->setDisplayFormat("MM/dd/yyyy");
+
+    edit->setToolTip(
+        "Click on month, day, or year to select the part you want,\n"
+        "then use the up/down arrows or mouse wheel to change it.\n"
+        "You can also open the calendar and pick a date.");
+
+    if (!dateStr.isEmpty()) {
+        QDate d = QDate::fromString(dateStr, Qt::ISODate);
+        edit->setDate(d.isValid() ? d : QDate::currentDate());
+    } else {
+        edit->setDate(QDate::currentDate());
     }
     return edit;
 }
@@ -153,7 +103,6 @@ static QComboBox* createStatusCombo(QWidget *parent, const QString &status)
     return combo;
 }
 
-// Composite widget with two QTimeEdit controls
 static QWidget* createTimeRangeWidget(QWidget *parent,
                                       const QString &startStr,
                                       const QString &endStr,
@@ -189,19 +138,23 @@ static QWidget* createTimeRangeWidget(QWidget *parent,
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
     , ui(new Ui::MainWindow)
+    , table(nullptr)
     , addButton(nullptr)
     , deleteButton(nullptr)
-    , table(nullptr)
+    , managePricingButton(nullptr)
 {
     ui->setupUi(this);
 
     setupDatabase();
+    loadPricingOptions();
     setupUI();
     loadCustomers();
 
     connect(addButton,    &QPushButton::clicked, this, &MainWindow::addCustomer);
     connect(deleteButton, &QPushButton::clicked, this, &MainWindow::deleteCustomer);
     connect(table,        &QTableWidget::itemChanged, this, &MainWindow::handleItemChanged);
+    connect(managePricingButton, &QPushButton::clicked,
+            this, &MainWindow::managePricingTypes);
 }
 
 MainWindow::~MainWindow()
@@ -231,6 +184,14 @@ void MainWindow::setupUI()
         "padding: 10px;"
         );
 
+    managePricingButton = new QPushButton("Manage Pricing Types...", this);
+    managePricingButton->setStyleSheet(
+        "background-color: #2196F3; "
+        "color: white; "
+        "font-size: 16px; "
+        "padding: 10px;"
+        );
+
     table = new QTableWidget(0, 12, this);
     QStringList headers;
     headers << "ID" << "Address" << "Name" << "Email"
@@ -238,13 +199,11 @@ void MainWindow::setupUI()
             << "Payment Status" << "Date" << "Time" << "Comments";
     table->setHorizontalHeaderLabels(headers);
 
-    // Header tooltips for pricing and total
     if (QTableWidgetItem *pricingHeader = table->horizontalHeaderItem(6)) {
         pricingHeader->setToolTip(
-            "Choose how this job is priced:\n"
-            "• LBR ($3/ft) – labor only\n"
-            "• LBR+MTRLS ($5/ft) – labor + materials\n"
-            "• FAMILY DISCOUNT ($2/ft) – discounted rate.");
+            "Choose how this job is priced.\n"
+            "Format: NAME ($rate/ft).\n"
+            "Use 'Manage Pricing Types...' to add more options.");
     }
     if (QTableWidgetItem *totalHeader = table->horizontalHeaderItem(7)) {
         totalHeader->setToolTip(
@@ -271,6 +230,7 @@ void MainWindow::setupUI()
     QHBoxLayout *buttonRow = new QHBoxLayout;
     buttonRow->addWidget(addButton);
     buttonRow->addWidget(deleteButton);
+    buttonRow->addWidget(managePricingButton);
 
     QWidget *central = new QWidget(this);
     QVBoxLayout *layout = new QVBoxLayout;
@@ -309,23 +269,82 @@ void MainWindow::setupDatabase()
             "startTime TEXT, "
             "endTime TEXT, "
             "comments TEXT)")) {
-        qWarning() << "Create table failed:" << query.lastError().text();
+        qWarning() << "Create Customers table failed:" << query.lastError().text();
     }
 
     if (!query.exec(
             "INSERT OR IGNORE INTO Customers (name, email, phone, address, "
             "feet, price, pricingType, status, date, startTime, endTime, comments) VALUES "
-            "('John Doe', 'john@example.com', '', '', NULL, NULL, 'Labor+Materials', 'PENDING', '', '', '', ''), "
-            "('Jane Smith', 'jane@example.com', '', '', NULL, NULL, 'Labor', 'PENDING', '', '', '', '')")) {
-        qWarning() << "Seed data failed:" << query.lastError().text();
+            "('John Doe', 'john@example.com', '', '', NULL, NULL, 'LABOR_MATERIALS', 'PENDING', '', '', '', ''), "
+            "('Jane Smith', 'jane@example.com', '', '', NULL, NULL, 'LABOR', 'PENDING', '', '', '', '')")) {
+        qWarning() << "Seed Customers data failed:" << query.lastError().text();
     }
+
+    if (!query.exec(
+            "CREATE TABLE IF NOT EXISTS PricingOptions ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "internalName TEXT UNIQUE, "
+            "displayName TEXT, "
+            "ratePerFoot REAL)")) {
+        qWarning() << "Create PricingOptions table failed:" << query.lastError().text();
+    }
+
+    if (!query.exec(
+            "INSERT OR IGNORE INTO PricingOptions (internalName, displayName, ratePerFoot) VALUES "
+            "('LABOR', 'LBR', 3.0), "
+            "('LABOR_MATERIALS', 'LBR+MTRLS', 5.0), "
+            "('FAMILY', 'FAMILY DISCOUNT', 2.0)")) {
+        qWarning() << "Seed PricingOptions data failed:" << query.lastError().text();
+    }
+}
+
+void MainWindow::loadPricingOptions()
+{
+    pricingOptions.clear();
+
+    QSqlQuery q("SELECT internalName, displayName, ratePerFoot FROM PricingOptions");
+    while (q.next()) {
+        PricingOption opt;
+        opt.internalName = q.value(0).toString();
+        opt.displayName  = q.value(1).toString();
+        opt.ratePerFoot  = q.value(2).toDouble();
+        pricingOptions.push_back(opt);
+    }
+}
+
+QComboBox *MainWindow::createPricingComboDynamic(const QString &currentInternalName)
+{
+    QComboBox *combo = new QComboBox(table);
+
+    for (const PricingOption &opt : pricingOptions) {
+        QString label = QString("%1 ($%2/ft)")
+        .arg(opt.displayName)
+            .arg(opt.ratePerFoot, 0, 'f', 2);
+
+        combo->addItem(label, opt.internalName);
+        int idx = combo->count() - 1;
+        combo->setItemData(idx, opt.ratePerFoot, Qt::UserRole + 1);
+    }
+
+    if (!currentInternalName.isEmpty()) {
+        for (int i = 0; i < combo->count(); ++i) {
+            if (combo->itemData(i).toString() == currentInternalName) {
+                combo->setCurrentIndex(i);
+                break;
+            }
+        }
+    }
+
+    combo->setToolTip(
+        "Select a pricing option.\n"
+        "Format: NAME ($rate/ft).");
+
+    return combo;
 }
 
 void MainWindow::loadCustomers()
 {
     table->blockSignals(true);
-
-    // Remove all existing rows (including old footer if present)
     table->setRowCount(0);
 
     QSqlQuery query(
@@ -349,8 +368,8 @@ void MainWindow::loadCustomers()
         QTableWidgetItem *feetItem = new QTableWidgetItem(feetText);
         table->setItem(row, 5, feetItem);
 
-        QString pricingType = query.value(7).toString();
-        QComboBox *pricingCombo = createPricingCombo(table, pricingType);
+        QString pricingTypeKey = query.value(7).toString();
+        QComboBox *pricingCombo = createPricingComboDynamic(pricingTypeKey);
         table->setCellWidget(row, 6, pricingCombo);
 
         int pricingRow = row;
@@ -435,7 +454,6 @@ void MainWindow::loadCustomers()
     header->setSectionResizeMode(QHeaderView::Stretch);
     header->resizeSection(11, 200);
 
-    // Now append exactly one NET REVENUE footer row
     updateTotalEarningsRow();
 
     table->blockSignals(false);
@@ -446,11 +464,8 @@ void MainWindow::updateTotalEarningsRow()
     if (!table)
         return;
 
-    // First remove any previous spans (from old footer)
     table->clearSpans();
 
-    // Remove any existing footer row if present.
-    // Footer row is always the last row and has empty ID (column 0).
     int rowCount = table->rowCount();
     if (rowCount > 0) {
         QTableWidgetItem *lastIdItem = table->item(rowCount - 1, 0);
@@ -460,7 +475,6 @@ void MainWindow::updateTotalEarningsRow()
         }
     }
 
-    // Compute total from DB
     double total = 0.0;
     QSqlQuery q("SELECT price FROM Customers WHERE price IS NOT NULL AND status = 'COMPLETE'");
     while (q.next())
@@ -468,20 +482,16 @@ void MainWindow::updateTotalEarningsRow()
 
     QString fullText = QString("NET REVENUE: $%1").arg(total, 0, 'f', 2);
 
-    // Status bar hint: NET REVENUE only counts COMPLETE jobs
     statusBar()->showMessage(
         "NET REVENUE only includes jobs marked COMPLETE.", 5000);
 
-    // Insert footer as the last row
     int footerRow = table->rowCount();
     table->insertRow(footerRow);
 
-    // ID cell blank to mark footer
     QTableWidgetItem *idFooter = new QTableWidgetItem;
     idFooter->setText(QString());
     table->setItem(footerRow, 0, idFooter);
 
-    // Text in Address column (column 1), spanning across visible columns
     QTableWidgetItem *footerItem = new QTableWidgetItem(fullText);
     table->setItem(footerRow, 1, footerItem);
 
@@ -498,7 +508,6 @@ void MainWindow::updateTotalEarningsRow()
     int spanCols = colCount - firstVisibleCol;
     table->setSpan(footerRow, firstVisibleCol, 1, spanCols);
 
-    // Make footer row read‑only and centered
     for (int c = 0; c < colCount; ++c) {
         QTableWidgetItem *it = table->item(footerRow, c);
         if (!it)
@@ -514,7 +523,7 @@ void MainWindow::addCustomer()
     if (!query.exec(
             "INSERT INTO Customers (name, email, phone, address, feet, price, "
             "pricingType, status, date, startTime, endTime, comments) "
-            "VALUES ('', '', '', '', NULL, NULL, 'Labor+Materials', 'PENDING', '', '', '', '')")) {
+            "VALUES ('', '', '', '', NULL, NULL, 'LABOR_MATERIALS', 'PENDING', '', '', '', '')")) {
         QMessageBox::warning(this, "Error", query.lastError().text());
         return;
     }
@@ -533,7 +542,6 @@ void MainWindow::deleteCustomer()
         return;
     }
 
-    // Prevent deleting footer row (it has empty ID)
     QTableWidgetItem *idItem = table->item(row, 0);
     if (!idItem || idItem->text().isEmpty()) {
         QMessageBox::information(this, "Delete Customer",
@@ -576,14 +584,13 @@ void MainWindow::handleStartTimeChanged(int row, const QTime &time)
 {
     QTableWidgetItem *idItem = table->item(row, 0);
     if (!idItem || idItem->text().isEmpty())
-        return; // ignore footer row
+        return;
 
     bool ok = false;
     int id = idItem->text().toInt(&ok);
     if (!ok)
         return;
 
-    // Validation: end time must not be before start time
     QWidget *timeRange = table->cellWidget(row, 10);
     if (timeRange) {
         auto layout = qobject_cast<QHBoxLayout *>(timeRange->layout());
@@ -595,7 +602,6 @@ void MainWindow::handleStartTimeChanged(int row, const QTime &time)
                 if (endTime.isValid() && endTime < time) {
                     QMessageBox::warning(this, "Invalid Time",
                                          "Start time cannot be after end time.");
-                    // Just revert startEdit to previous value from DB
                     QSqlQuery q;
                     q.prepare("SELECT startTime FROM Customers WHERE id = :id");
                     q.bindValue(":id", id);
@@ -626,14 +632,13 @@ void MainWindow::handleEndTimeChanged(int row, const QTime &time)
 {
     QTableWidgetItem *idItem = table->item(row, 0);
     if (!idItem || idItem->text().isEmpty())
-        return; // ignore footer row
+        return;
 
     bool ok = false;
     int id = idItem->text().toInt(&ok);
     if (!ok)
         return;
 
-    // Validation: end time must not be before start time
     QWidget *timeRange = table->cellWidget(row, 10);
     if (timeRange) {
         auto layout = qobject_cast<QHBoxLayout *>(timeRange->layout());
@@ -645,7 +650,6 @@ void MainWindow::handleEndTimeChanged(int row, const QTime &time)
                 if (startTime.isValid() && time < startTime) {
                     QMessageBox::warning(this, "Invalid Time",
                                          "End time cannot be before start time.");
-                    // Revert endEdit to previous value from DB
                     QSqlQuery q;
                     q.prepare("SELECT endTime FROM Customers WHERE id = :id");
                     q.bindValue(":id", id);
@@ -676,7 +680,7 @@ void MainWindow::handleDateChanged(int row, const QDate &date)
 {
     QTableWidgetItem *idItem = table->item(row, 0);
     if (!idItem || idItem->text().isEmpty())
-        return; // ignore footer row
+        return;
 
     bool ok = false;
     int id = idItem->text().toInt(&ok);
@@ -703,7 +707,6 @@ void MainWindow::handleItemChanged(QTableWidgetItem *item)
     int col = item->column();
     int row = item->row();
 
-    // Ignore footer row (empty ID)
     QTableWidgetItem *idItem = table->item(row, 0);
     if (!idItem || idItem->text().isEmpty())
         return;
@@ -732,14 +735,12 @@ void MainWindow::handleItemChanged(QTableWidgetItem *item)
 
     QSqlQuery query;
 
-    // ---- Email validation ----
-    if (col == 3) {
+    if (col == 3) { // email
         if (!newValue.isEmpty()) {
             QRegularExpression re(R"((\S+@\S+\.\S+))");
             if (!re.match(newValue).hasMatch()) {
                 QMessageBox::warning(this, "Invalid Email",
                                      "Please enter a valid email address.");
-                // Revert to DB value
                 QSqlQuery q;
                 q.prepare("SELECT email FROM Customers WHERE id = :id");
                 q.bindValue(":id", id);
@@ -753,17 +754,15 @@ void MainWindow::handleItemChanged(QTableWidgetItem *item)
         }
     }
 
-    if (col == 5) {
+    if (col == 5) { // feet
         double feet = 0.0;
         bool feetOk = false;
         if (!item->text().isEmpty())
             feet = item->text().toDouble(&feetOk);
 
-        // Validation: number and non‑negative
         if (!feetOk || feet < 0) {
             QMessageBox::warning(this, "Invalid Feet",
                                  "Please enter a non‑negative number for feet.");
-            // Revert to DB value
             QSqlQuery q;
             q.prepare("SELECT feet FROM Customers WHERE id = :id");
             q.bindValue(":id", id);
@@ -778,19 +777,16 @@ void MainWindow::handleItemChanged(QTableWidgetItem *item)
             return;
         }
 
-        QString comboText = "LBR+MTRLS ($5/ft)";
-        if (QWidget *w = table->cellWidget(row, 6)) {
-            if (QComboBox *combo = qobject_cast<QComboBox*>(w))
-                comboText = combo->currentText();
-        }
+        QString pricingTypeKey;
+        double rate = 0.0;
 
-        QString pricingTypeForDb;
-        if (comboText.startsWith("LBR ($3"))
-            pricingTypeForDb = "Labor";
-        else if (comboText.startsWith("FAMILY DISCOUNT"))
-            pricingTypeForDb = "Family";
-        else
-            pricingTypeForDb = "Labor+Materials";
+        if (QWidget *w = table->cellWidget(row, 6)) {
+            if (QComboBox *combo = qobject_cast<QComboBox*>(w)) {
+                int idx = combo->currentIndex();
+                pricingTypeKey = combo->itemData(idx).toString();
+                rate = combo->itemData(idx, Qt::UserRole + 1).toDouble();
+            }
+        }
 
         if (feet <= 0) {
             table->blockSignals(true);
@@ -802,10 +798,10 @@ void MainWindow::handleItemChanged(QTableWidgetItem *item)
             query.prepare("UPDATE Customers "
                           "SET feet = NULL, price = NULL, pricingType = :ptype "
                           "WHERE id = :id");
-            query.bindValue(":ptype", pricingTypeForDb);
+            query.bindValue(":ptype", pricingTypeKey);
             query.bindValue(":id", id);
         } else {
-            double price = computePrice(feet, pricingTypeForDb);
+            double price = feet * rate;
 
             table->blockSignals(true);
             QTableWidgetItem *totalItem = table->item(row, 7);
@@ -818,7 +814,7 @@ void MainWindow::handleItemChanged(QTableWidgetItem *item)
                           "WHERE id = :id");
             query.bindValue(":feet", feet);
             query.bindValue(":price", price);
-            query.bindValue(":ptype", pricingTypeForDb);
+            query.bindValue(":ptype", pricingTypeKey);
             query.bindValue(":id", id);
         }
     } else {
@@ -833,7 +829,220 @@ void MainWindow::handleItemChanged(QTableWidgetItem *item)
                              "Could not update customer: " + query.lastError().text());
         loadCustomers();
     } else {
-        // Rebuild footer row with new total
         updateTotalEarningsRow();
     }
+}
+
+void MainWindow::managePricingTypes()
+{
+    QStringList actions;
+    actions << "Add new pricing type" << "Delete existing pricing type";
+
+    bool okAction = false;
+    QString action = QInputDialog::getItem(
+        this,
+        "Manage Pricing Types",
+        "What would you like to do?",
+        actions,
+        0,
+        false,
+        &okAction
+        );
+
+    if (!okAction || action.isEmpty())
+        return;
+
+    if (action == "Add new pricing type") {
+        bool okName = false;
+        QString name = QInputDialog::getText(
+            this,
+            "Add Pricing Type",
+            "Pricing name (e.g. SPECIAL DISCOUNT):",
+            QLineEdit::Normal,
+            "",
+            &okName
+            );
+
+        if (!okName || name.trimmed().isEmpty())
+            return;
+
+        name = name.trimmed();
+
+        bool okRate = false;
+        double rate = QInputDialog::getDouble(
+            this,
+            "Add Pricing Type",
+            "Rate per foot (e.g. 2.75):",
+            1.0,
+            0.0,
+            1000.0,
+            2,
+            &okRate
+            );
+
+        if (!okRate)
+            return;
+
+        QString key = name.toUpper();
+        key.replace(" ", "_");
+
+        QSqlQuery q;
+        q.prepare("INSERT OR IGNORE INTO PricingOptions (internalName, displayName, ratePerFoot) "
+                  "VALUES (:key, :disp, :rate)");
+        q.bindValue(":key",  key);
+        q.bindValue(":disp", name.toUpper());
+        q.bindValue(":rate", rate);
+
+        if (!q.exec()) {
+            QMessageBox::warning(this, "Add Pricing Type",
+                                 "Failed to add pricing type: " + q.lastError().text());
+            return;
+        }
+
+        loadPricingOptions();
+
+        table->blockSignals(true);
+
+        int rowCount = table->rowCount();
+        for (int row = 0; row < rowCount; ++row) {
+            QTableWidgetItem *idItem = table->item(row, 0);
+            if (!idItem || idItem->text().isEmpty())
+                continue;
+
+            QString currentKey;
+            QSqlQuery q2;
+            q2.prepare("SELECT pricingType FROM Customers WHERE id = :id");
+            q2.bindValue(":id", idItem->text().toInt());
+            if (q2.exec() && q2.next())
+                currentKey = q2.value(0).toString();
+
+            QComboBox *newCombo = createPricingComboDynamic(currentKey);
+
+            QWidget *old = table->cellWidget(row, 6);
+            table->setCellWidget(row, 6, newCombo);
+            if (old)
+                old->deleteLater();
+
+            int pricingRow = row;
+            connect(newCombo, &QComboBox::currentTextChanged, this,
+                    [this, pricingRow](const QString &) {
+                        QTableWidgetItem *feetItem = table->item(pricingRow, 5);
+                        if (!feetItem) {
+                            feetItem = new QTableWidgetItem;
+                            table->setItem(pricingRow, 5, feetItem);
+                        }
+                        handleItemChanged(feetItem);
+                    });
+        }
+
+        table->blockSignals(false);
+
+        QMessageBox::information(this, "Add Pricing Type",
+                                 "New pricing type added. It is now available in the Pricing Type dropdown.");
+        return;
+    }
+
+    // Delete flow
+    if (pricingOptions.isEmpty()) {
+        QMessageBox::information(this, "Delete Pricing Type",
+                                 "There are no pricing types to delete.");
+        return;
+    }
+
+    QStringList items;
+    for (const PricingOption &opt : pricingOptions) {
+        items << QString("%1 ($%2/ft) [%3]")
+        .arg(opt.displayName)
+            .arg(opt.ratePerFoot, 0, 'f', 2)
+            .arg(opt.internalName);
+    }
+
+    bool okChoice = false;
+    QString choice = QInputDialog::getItem(
+        this,
+        "Delete Pricing Type",
+        "Select a pricing type to delete:",
+        items,
+        0,
+        false,
+        &okChoice
+        );
+
+    if (!okChoice || choice.isEmpty())
+        return;
+
+    int lb = choice.lastIndexOf('[');
+    int rb = choice.lastIndexOf(']');
+    if (lb == -1 || rb == -1 || rb <= lb + 1) {
+        QMessageBox::warning(this, "Delete Pricing Type",
+                             "Could not parse selected pricing type.");
+        return;
+    }
+    QString internalName = choice.mid(lb + 1, rb - lb - 1);
+
+    QSqlQuery qCount;
+    qCount.prepare("SELECT COUNT(*) FROM Customers WHERE pricingType = :key");
+    qCount.bindValue(":key", internalName);
+    if (!qCount.exec() || !qCount.next()) {
+        QMessageBox::warning(this, "Delete Pricing Type",
+                             "Failed to check usage for this pricing type.");
+        return;
+    }
+
+    int count = qCount.value(0).toInt();
+    if (count > 0) {
+        QMessageBox::warning(this, "Delete Pricing Type",
+                             "This pricing type is used by existing customers and cannot be deleted.");
+        return;
+    }
+
+    QSqlQuery qDel;
+    qDel.prepare("DELETE FROM PricingOptions WHERE internalName = :key");
+    qDel.bindValue(":key", internalName);
+    if (!qDel.exec()) {
+        QMessageBox::warning(this, "Delete Pricing Type",
+                             "Failed to delete pricing type: " + qDel.lastError().text());
+        return;
+    }
+
+    loadPricingOptions();
+
+    table->blockSignals(true);
+
+    int rowCount = table->rowCount();
+    for (int row = 0; row < rowCount; ++row) {
+        QTableWidgetItem *idItem = table->item(row, 0);
+        if (!idItem || idItem->text().isEmpty())
+            continue;
+
+        QString currentKey;
+        QSqlQuery q2;
+        q2.prepare("SELECT pricingType FROM Customers WHERE id = :id");
+        q2.bindValue(":id", idItem->text().toInt());
+        if (q2.exec() && q2.next())
+            currentKey = q2.value(0).toString();
+
+        QComboBox *newCombo = createPricingComboDynamic(currentKey);
+
+        QWidget *old = table->cellWidget(row, 6);
+        table->setCellWidget(row, 6, newCombo);
+        if (old)
+            old->deleteLater();
+
+        int pricingRow = row;
+        connect(newCombo, &QComboBox::currentTextChanged, this,
+                [this, pricingRow](const QString &) {
+                    QTableWidgetItem *feetItem = table->item(pricingRow, 5);
+                    if (!feetItem) {
+                        feetItem = new QTableWidgetItem;
+                        table->setItem(pricingRow, 5, feetItem);
+                    }
+                    handleItemChanged(feetItem);
+                });
+    }
+
+    table->blockSignals(false);
+
+    QMessageBox::information(this, "Delete Pricing Type",
+                             "Pricing type deleted successfully.");
 }
